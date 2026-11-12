@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.cobble.Config;
 import io.cobble.Db;
-import io.cobble.ExpandStorageMode;
+import io.cobble.ImportStorageMode;
 import io.cobble.ShardSnapshot;
 
 import org.junit.jupiter.api.Test;
@@ -41,15 +41,21 @@ class CobbleFastCopyRestoreITTest {
             Config targetConfig =
                     configWithVolumes(customUri(tempDir.resolve("target")), sharedSnapshotRoot);
 
-            try (Db target = Db.restoreWithManifest(targetConfig, firstSnapshot.manifestPath)) {
+            try (Db target =
+                    Db.openNewWithManifestPath(
+                            targetConfig,
+                            firstSnapshot.manifestPath,
+                            null,
+                            null,
+                            ImportStorageMode.REFERENCE_PERSISTENT)) {
                 FastCopyTestFileSystem.resetFastCopyCount();
                 target.expandBucket(
                         secondSnapshot.dbId,
                         secondSnapshot.snapshotId,
                         new int[] {1},
                         new int[] {1},
-                        ExpandStorageMode.ADOPT_ASYNC);
-                target.waitForExpandAdoption(TimeUnit.SECONDS.toMillis(10));
+                        ImportStorageMode.ADOPT_ASYNC);
+                target.waitForImportAdoption(TimeUnit.SECONDS.toMillis(10));
                 waitForFastCopy();
                 assertArrayEquals(value, target.get(1, key, 0));
             }

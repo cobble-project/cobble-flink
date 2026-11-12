@@ -2,12 +2,14 @@ package io.cobble.flink.state;
 
 import io.cobble.Config;
 import io.cobble.RecoveryMode;
+import io.cobble.RescaleOptions;
 import io.cobble.ShardSnapshot;
 import io.cobble.flink.common.CobbleFlinkStorageConfig;
 import io.cobble.flink.common.CobbleNativeMetrics;
 import io.cobble.flink.common.CobbleSnapshotVolumeRoots;
 import io.cobble.flink.common.CobbleStateDescriptor;
 import io.cobble.structured.Db;
+import io.cobble.structured.ImportStorageMode;
 
 import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.configuration.Configuration;
@@ -654,12 +656,21 @@ final class CobbleKeyedStateBackendBuilder<K> {
 
         RestoreSource baseSource = selectBaseSource(relevantSources);
         CobbleSnapshotMetadata baseMetadata = baseSource.metadata;
+        // Flink can retry from the source checkpoint. The next checkpoint persists the final
+        // topology, so skip snapshots around intermediate bucket changes.
+        RescaleOptions rescaleOptions = new RescaleOptions();
+        rescaleOptions.snapshotBefore = false;
+        rescaleOptions.snapshotAfter = false;
         Db db =
-                Db.restoreWithManifest(
-                        configPath.toString(), baseMetadata.shardSnapshot().manifestPath);
+                Db.openNewWithManifestPath(
+                        configPath.toString(),
+                        baseMetadata.shardSnapshot().manifestPath,
+                        null,
+                        null,
+                        ImportStorageMode.ADOPT_ASYNC);
         boolean success = false;
         try {
-            shrinkBaseSourceToTargetRange(db, baseSource.keyGroupRange);
+            shrinkBaseSourceToTargetRange(db, baseSource.keyGroupRange, rescaleOptions);
             for (RestoreSource source : relevantSources) {
                 if (source == baseSource) {
                     continue;
@@ -671,10 +682,11 @@ final class CobbleKeyedStateBackendBuilder<K> {
                         source.metadata.shardSnapshot().manifestPath,
                         intersectionStarts,
                         intersectionEnds,
-                        io.cobble.structured.ExpandStorageMode.ADOPT_ASYNC);
+                        ImportStorageMode.ADOPT_ASYNC,
+                        rescaleOptions);
             }
             if (relevantSources.stream().anyMatch(source -> source.metadata.exportedSavepoint())) {
-                db.waitForExpandAdoption(
+                db.waitForImportAdoption(
                         flinkConfig
                                 .get(
                                         org.apache.flink.streaming.api.environment
@@ -704,7 +716,8 @@ final class CobbleKeyedStateBackendBuilder<K> {
         return Preconditions.checkNotNull(baseSource);
     }
 
-    private void shrinkBaseSourceToTargetRange(Db db, KeyGroupRange sourceRange) {
+    private void shrinkBaseSourceToTargetRange(
+            Db db, KeyGroupRange sourceRange, RescaleOptions rescaleOptions) {
         List<Integer> rangeStarts = new ArrayList<>(2);
         List<Integer> rangeEnds = new ArrayList<>(2);
         if (sourceRange.getStartKeyGroup() < keyGroupRange.getStartKeyGroup()) {
@@ -718,7 +731,8 @@ final class CobbleKeyedStateBackendBuilder<K> {
         if (!rangeStarts.isEmpty()) {
             db.shrinkBucket(
                     rangeStarts.stream().mapToInt(Integer::intValue).toArray(),
-                    rangeEnds.stream().mapToInt(Integer::intValue).toArray());
+                    rangeEnds.stream().mapToInt(Integer::intValue).toArray(),
+                    rescaleOptions);
         }
     }
 

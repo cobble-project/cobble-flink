@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.cobble.Config;
 import io.cobble.Db;
+import io.cobble.ImportStorageMode;
 import io.cobble.flink.catalog.CobbleCatalogTableReference;
 import io.cobble.flink.common.table.CobbleTableRowConverter;
 import io.cobble.table.CatalogTable;
@@ -60,10 +61,13 @@ class CobbleSqlSinkMetricsTest {
             CobbleShardCommittable complete =
                     serializer.deserialize(serializer.getVersion(), serializer.serialize(prepared));
             try (Db reader =
-                            Db.restoreWithManifest(
+                            Db.openNewWithManifestPath(
                                     CobbleSinkPaths.createWriterConfigForWriterPath(
                                             config, tempDir.resolve("read").toString()),
-                                    complete.shardSnapshot.manifestPath);
+                                    complete.shardSnapshot.manifestPath,
+                                    null,
+                                    null,
+                                    ImportStorageMode.REFERENCE_PERSISTENT);
                     Table table = Table.open(reader, CobbleTableRowConverter.TABLE_NAME)) {
                 assertEquals(
                         Arrays.asList(Value.int64(1L), Value.string("before"), Value.int32(1)),

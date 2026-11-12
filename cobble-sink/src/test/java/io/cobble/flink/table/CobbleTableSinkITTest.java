@@ -11,6 +11,7 @@ import io.cobble.Config;
 import io.cobble.Db;
 import io.cobble.DbCoordinator;
 import io.cobble.GlobalSnapshot;
+import io.cobble.ImportStorageMode;
 import io.cobble.ShardSnapshot;
 import io.cobble.flink.catalog.CobbleCatalogTableReference;
 import io.cobble.flink.common.CobbleConnectorStorageOptions;
@@ -772,9 +773,12 @@ class CobbleTableSinkITTest {
         for (ShardSnapshot shardSnapshot : globalSnapshot.shardSnapshots) {
             Path restoreDir = tempDir.resolve("restore-" + shardSnapshot.dbId + "-" + id);
             Db restoredDb =
-                    Db.restoreWithManifest(
+                    Db.openNewWithManifestPath(
                             createRestoreConfig(restoreDir, sinkConfig),
-                            shardSnapshot.manifestPath);
+                            shardSnapshot.manifestPath,
+                            null,
+                            null,
+                            ImportStorageMode.REFERENCE_PERSISTENT);
             try {
                 try (Table table = Table.open(restoredDb, CobbleTableRowConverter.TABLE_NAME)) {
                     List<Value> row = table.get(table.keyBuilder().push(Value.int64(id)).build());
@@ -906,9 +910,12 @@ class CobbleTableSinkITTest {
             Path restoreDir =
                     tempDir.resolve("restore-" + shardSnapshot.dbId + "-" + id + "-probe");
             Db restoredDb =
-                    Db.restoreWithManifest(
+                    Db.openNewWithManifestPath(
                             createRestoreConfig(restoreDir, sinkConfig),
-                            shardSnapshot.manifestPath);
+                            shardSnapshot.manifestPath,
+                            null,
+                            null,
+                            ImportStorageMode.REFERENCE_PERSISTENT);
             try {
                 try (Table table = Table.open(restoredDb, CobbleTableRowConverter.TABLE_NAME)) {
                     List<Value> row = table.get(table.keyBuilder().push(Value.int64(id)).build());
