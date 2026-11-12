@@ -29,11 +29,7 @@ final class CobbleNativeSavepoint implements Closeable {
     private boolean published;
     private boolean closed;
 
-    CobbleNativeSavepoint(
-            Db db,
-            long snapshotId,
-            CheckpointOptions options,
-            CobbleFlinkStorageConfig storage)
+    CobbleNativeSavepoint(Db db, CheckpointOptions options, CobbleFlinkStorageConfig storage)
             throws IOException {
         Path savepointDirectory =
                 AbstractFsCheckpointStorageAccess.decodePathFromReference(
@@ -44,7 +40,8 @@ final class CobbleNativeSavepoint implements Closeable {
                         CobbleFlinkStorageConfig.nativePath(directory.toUri()));
         storage.fill(destination);
         this.storage = storage;
-        handle = db.exportSnapshot(snapshotId, destination);
+        // This call captures state before returning; only destination materialization is async.
+        handle = db.snapshotTo(destination);
     }
 
     ShardSnapshot await(long timeoutMillis) throws Exception {

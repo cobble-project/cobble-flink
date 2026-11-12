@@ -370,7 +370,8 @@ When state TTL is enabled, keep TaskManager and compactor host clocks synchroniz
 ## Native Savepoints
 
 Native savepoints are supported by both synchronous and Flink 2.x asynchronous
-state. Native files are independently exported beneath the savepoint location,
+state. State is captured at the savepoint barrier and independently materialized
+beneath the savepoint location, without publishing an online checkpoint snapshot,
 so deleting the source checkpoint and local backend directories does not invalidate
 the savepoint. Restore uses `CLAIM` mode but imports into a new backend rather than
 resuming the exported database in place. Restore requires read/write access to the

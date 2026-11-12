@@ -91,9 +91,45 @@ final class CobbleSnapshotStrategy
         PendingSnapshot<ShardSnapshot> pendingSnapshot = cobbleDb.startAsyncSnapshot();
         CobbleSnapshotResources snapshotResources =
                 new CobbleSnapshotResources(
-                        cobbleDb, pendingSnapshot.snapshotId(), pendingSnapshot.future());
+                        cobbleDb, pendingSnapshot.snapshotId(), pendingSnapshot.future(), null, 0L);
         pendingSnapshots.put(checkpointId, snapshotResources);
         return snapshotResources;
+    }
+
+    // Flink does not pass options to syncPrepareResources. Bind the savepoint destination here so
+    // the native capture runs at the barrier, before asynchronous materialization.
+    SnapshotStrategy<KeyedStateHandle, CobbleSnapshotResources> forOptions(
+            CheckpointOptions options) {
+        if (!options.getCheckpointType().isSavepoint()) {
+            return this;
+        }
+        return new SnapshotStrategy<KeyedStateHandle, CobbleSnapshotResources>() {
+            @Override
+            public CobbleSnapshotResources syncPrepareResources(long checkpointId)
+                    throws Exception {
+                if (!hasRegisteredState.get()) {
+                    return CobbleSnapshotResources.empty();
+                }
+                CobbleNativeSavepoint savepoint =
+                        new CobbleNativeSavepoint(cobbleDb, options, snapshotConfig.storage);
+                CobbleSnapshotResources resources =
+                        new CobbleSnapshotResources(
+                                cobbleDb, -1L, null, savepoint, snapshotConfig.exportTimeoutMillis);
+                pendingSnapshots.put(checkpointId, resources);
+                return resources;
+            }
+
+            @Override
+            public SnapshotResultSupplier<KeyedStateHandle> asyncSnapshot(
+                    CobbleSnapshotResources resources,
+                    long checkpointId,
+                    long timestamp,
+                    @Nonnull CheckpointStreamFactory streamFactory,
+                    @Nonnull CheckpointOptions checkpointOptions) {
+                return CobbleSnapshotStrategy.this.asyncSnapshot(
+                        resources, checkpointId, timestamp, streamFactory, checkpointOptions);
+            }
+        };
     }
 
     // Canonical savepoints use the separate synchronous savepoint() path.
@@ -117,12 +153,7 @@ final class CobbleSnapshotStrategy
             return registry -> SnapshotResult.empty();
         }
         return registry ->
-                materializeSnapshot(
-                        snapshotResources,
-                        checkpointId,
-                        streamFactory,
-                        checkpointOptions,
-                        registry);
+                materializeSnapshot(snapshotResources, checkpointId, streamFactory, registry);
     }
 
     void notifyCheckpointComplete(long checkpointId) {
@@ -166,7 +197,9 @@ final class CobbleSnapshotStrategy
             return trackedSnapshot.snapshotId;
         }
         CobbleSnapshotResources pendingSnapshot = pendingSnapshots.get(checkpointId);
-        return pendingSnapshot == null ? null : pendingSnapshot.snapshotId;
+        return pendingSnapshot == null || pendingSnapshot.savepoint != null
+                ? null
+                : pendingSnapshot.snapshotId;
     }
 
     void close() {
@@ -185,7 +218,6 @@ final class CobbleSnapshotStrategy
             CobbleSnapshotResources snapshotResources,
             long checkpointId,
             CheckpointStreamFactory streamFactory,
-            CheckpointOptions options,
             CloseableRegistry snapshotCloseableRegistry)
             throws Exception {
         CheckpointStreamWithResultProvider streamProvider =
@@ -194,25 +226,16 @@ final class CobbleSnapshotStrategy
         snapshotCloseableRegistry.registerCloseable(streamProvider);
 
         SnapshotResult<StreamStateHandle> streamResult = null;
-        CobbleNativeSavepoint export = null;
-        boolean nativeSavepoint = options.getCheckpointType().isSavepoint();
+        CobbleNativeSavepoint export = snapshotResources.savepoint;
+        boolean nativeSavepoint = export != null;
         boolean success = false;
         try {
-            ShardSnapshot shardSnapshot = snapshotResources.awaitSnapshot();
-            List<String> snapshotVolumes = volumeDirectories;
-            if (nativeSavepoint) {
-                export =
-                        new CobbleNativeSavepoint(
-                                cobbleDb,
-                                shardSnapshot.snapshotId,
-                                options,
-                                snapshotConfig.storage);
-                snapshotResources.attachExport(export);
+            if (export != null) {
                 snapshotCloseableRegistry.registerCloseable(export);
-                shardSnapshot = export.await(snapshotConfig.exportTimeoutMillis);
-                snapshotVolumes = export.volumeDirectories();
-                snapshotResources.cleanupSource(checkpointId);
             }
+            ShardSnapshot shardSnapshot = snapshotResources.awaitSnapshot();
+            List<String> snapshotVolumes =
+                    export == null ? volumeDirectories : export.volumeDirectories();
             List<CobbleStateDescriptor> stateDescriptors = stateDescriptorSupplier.get();
             if (stateDescriptors.isEmpty()) {
                 throw new IOException(
@@ -298,26 +321,32 @@ final class CobbleSnapshotStrategy
     static final class CobbleSnapshotResources implements SnapshotResources {
 
         private static final CobbleSnapshotResources EMPTY =
-                new CobbleSnapshotResources(null, -1L, CompletableFuture.completedFuture(null));
+                new CobbleSnapshotResources(
+                        null, -1L, CompletableFuture.completedFuture(null), null, 0L);
 
         private final Db cobbleDb;
         private final long snapshotId;
         private final CompletableFuture<ShardSnapshot> snapshotFuture;
-        private final AtomicBoolean released;
         private final AtomicBoolean published;
         private final AtomicBoolean retained;
         private final AtomicBoolean cleanupHandled;
-        private CobbleNativeSavepoint export;
+        private final CobbleNativeSavepoint savepoint;
+        private final long exportTimeoutMillis;
 
         private CobbleSnapshotResources(
-                Db cobbleDb, long snapshotId, CompletableFuture<ShardSnapshot> snapshotFuture) {
+                Db cobbleDb,
+                long snapshotId,
+                CompletableFuture<ShardSnapshot> snapshotFuture,
+                CobbleNativeSavepoint savepoint,
+                long exportTimeoutMillis) {
             this.cobbleDb = cobbleDb;
             this.snapshotId = snapshotId;
             this.snapshotFuture = snapshotFuture;
-            this.released = new AtomicBoolean(false);
             this.published = new AtomicBoolean(false);
             this.retained = new AtomicBoolean(false);
             this.cleanupHandled = new AtomicBoolean(false);
+            this.savepoint = savepoint;
+            this.exportTimeoutMillis = exportTimeoutMillis;
         }
 
         static CobbleSnapshotResources empty() {
@@ -330,6 +359,9 @@ final class CobbleSnapshotStrategy
 
         ShardSnapshot awaitSnapshot() throws Exception {
             try {
+                if (savepoint != null) {
+                    return savepoint.await(exportTimeoutMillis);
+                }
                 ShardSnapshot snapshot = snapshotFuture.get();
                 retainSnapshot(snapshot);
                 return snapshot;
@@ -349,30 +381,19 @@ final class CobbleSnapshotStrategy
             published.set(true);
         }
 
-        synchronized void attachExport(CobbleNativeSavepoint export) throws IOException {
-            this.export = export;
-            if (released.get() || cleanupHandled.get()) {
-                export.close();
-                throw new IOException("Cobble savepoint cancelled before export.");
-            }
-        }
-
         synchronized void cleanupAfterAbort(long checkpointId) {
-            try {
-                if (export != null) {
-                    try {
-                        export.close();
-                    } catch (IOException e) {
-                        throw new IllegalStateException(
-                                "Failed to clean Cobble savepoint export.", e);
-                    }
+            if (savepoint != null) {
+                try {
+                    savepoint.close();
+                } catch (IOException e) {
+                    throw new IllegalStateException("Failed to clean Cobble savepoint export.", e);
                 }
-            } finally {
+            } else {
                 cleanupSource(checkpointId);
             }
         }
 
-        void cleanupSource(long checkpointId) {
+        private void cleanupSource(long checkpointId) {
             if (!cleanupHandled.compareAndSet(false, true) || snapshotId < 0 || cobbleDb == null) {
                 return;
             }
@@ -405,13 +426,13 @@ final class CobbleSnapshotStrategy
 
         @Override
         public synchronized void release() {
-            released.set(true);
-            if (export != null) {
+            if (savepoint != null) {
                 try {
-                    export.close();
+                    savepoint.close();
                 } catch (IOException ignored) {
                     // Best effort during backend shutdown.
                 }
+                return;
             }
             if (snapshotId >= 0
                     && !published.get()

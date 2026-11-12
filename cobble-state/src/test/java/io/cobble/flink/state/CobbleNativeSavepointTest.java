@@ -74,11 +74,14 @@ class CobbleNativeSavepointTest {
                                     new org.apache.flink.core.fs.Path(savepoint.toUri())));
             CobbleNativeSavepoint export =
                     new CobbleNativeSavepoint(
-                            db,
-                            source.snapshotId,
-                            options,
-                            CobbleFlinkStorageConfig.empty().withRoutes(config));
+                            db, options, CobbleFlinkStorageConfig.empty().withRoutes(config));
             ShardSnapshot exported = export.await(30000);
+            assertFalse(
+                    Files.exists(
+                            root.resolve("source")
+                                    .resolve(source.dbId)
+                                    .resolve("snapshot/SNAPSHOT-" + exported.snapshotId)),
+                    "native savepoints must not publish an online shard snapshot");
             Path directory = savepoint.resolve("cobble").resolve(exported.dbId);
             assertTrue(Files.isDirectory(directory));
             if (publish) export.markPublished();

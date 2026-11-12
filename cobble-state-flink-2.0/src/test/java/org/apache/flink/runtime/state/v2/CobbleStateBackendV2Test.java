@@ -167,6 +167,12 @@ class CobbleStateBackendV2Test extends StateBackendTestV2Base<CobbleStateBackend
                                                             tempDirectory
                                                                     .resolve("savepoints")
                                                                     .toUri()))));
+            RecordContext<Integer> later = controller.buildContext(7, 7);
+            later.retain();
+            controller.setCurrentContext(later);
+            state.update(22);
+            later.release();
+            controller.drainInflightRecords(0);
             nativeFuture.run();
             exported = nativeFuture.get().getJobManagerOwnedSnapshot();
             assertThat(asyncFailure.get()).isNull();

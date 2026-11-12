@@ -574,7 +574,7 @@ final class CobbleKeyedStateBackend<K> extends AbstractKeyedStateBackend<K> {
             flushPendingTimerWrites();
             return new SnapshotStrategyRunner<>(
                             "Cobble shard snapshot",
-                            snapshotStrategy,
+                            snapshotStrategy.forOptions(checkpointOptions),
                             cancelStreamRegistry,
                             SnapshotExecutionType.ASYNCHRONOUS)
                     .snapshot(checkpointId, timestamp, streamFactory, checkpointOptions);

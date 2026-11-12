@@ -308,7 +308,7 @@ final class CobbleAsyncKeyedStateBackend<K> implements AsyncKeyedStateBackend<K>
             flushPendingTimerWrites();
             return new SnapshotStrategyRunner<>(
                             "Cobble async shard snapshot",
-                            snapshotStrategy,
+                            snapshotStrategy.forOptions(checkpointOptions),
                             cancelStreamRegistry,
                             SnapshotExecutionType.ASYNCHRONOUS)
                     .snapshot(checkpointId, timestamp, streamFactory, checkpointOptions);
