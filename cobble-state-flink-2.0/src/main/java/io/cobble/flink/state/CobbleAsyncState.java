@@ -130,6 +130,10 @@ abstract class CobbleAsyncState<K, N, V> implements AutoCloseable {
         return rowKeyBuilders.get().buildMapKeyNamespacePrefix(key(request), namespace(request));
     }
 
+    final int serializedKeyLength() {
+        return rowKeyBuilders.get().serializedKeyLength();
+    }
+
     final TypeSerializer<V> valueSerializer() {
         return valueSerializers.get();
     }

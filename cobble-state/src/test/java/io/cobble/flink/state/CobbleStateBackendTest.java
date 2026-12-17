@@ -12,6 +12,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import io.cobble.CancelledError;
 import io.cobble.CobbleCli;
@@ -1736,6 +1740,22 @@ class CobbleStateBackendTest {
         assertEquals(keyBytes.length + namespaceBytes.length, encoded.length);
         assertByteSegmentEquals(encoded, 0, keyBytes);
         assertByteSegmentEquals(encoded, keyBytes.length, namespaceBytes);
+    }
+
+    @Test
+    void mapPrefixReusesSerializedKeyLengthForArrayKeys() throws Exception {
+        BytePrimitiveArraySerializer serializer = spy(BytePrimitiveArraySerializer.INSTANCE);
+        CobbleStateKeySerializer.ReusableSerializedKeyBuilder<byte[], String> builder =
+                new CobbleStateKeySerializer.ReusableSerializedKeyBuilder<>(
+                        serializer, StringSerializer.INSTANCE, 64);
+
+        // An array and its defensive copy are not equal by identity.
+        for (byte[] key : new byte[][] {{1, 2}, {3}}) {
+            builder.buildMapKeyNamespacePrefix(key, "ns");
+            assertEquals(Integer.BYTES + key.length, builder.serializedKeyLength());
+            verify(serializer).serialize(same(key), any(DataOutputView.class));
+            verify(serializer).copy(same(key));
+        }
     }
 
     @Test
@@ -4689,6 +4709,39 @@ class CobbleStateBackendTest {
             assertEquals(
                     Collections.singletonList("new"),
                     toList(listState(backend, "clear-list", "ns").get()));
+        }
+    }
+
+    @Test
+    void mapStateClearDoesNotDeletePrefixedEmptyArrayNamespace(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context =
+                createBackendContext(tempDir, false, null, MemorySize.ofMebiBytes(1))) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            backend.setCurrentKey(1);
+            MapState<String, String> state =
+                    backend.getPartitionedState(
+                            new byte[0],
+                            BytePrimitiveArraySerializer.INSTANCE,
+                            new MapStateDescriptor<>("clear-prefix", String.class, String.class));
+            for (int i = 0; i < 130; i++) {
+                state.put("key-" + i, "empty-namespace");
+            }
+            ((InternalKvState<?, byte[], ?>) state).setCurrentNamespace(null);
+            state.put("key", "null-namespace");
+            Iterator<String> iterator = state.keys().iterator();
+            assertEquals("key", iterator.next());
+            iterator.remove();
+            assertFalse(iterator.hasNext());
+            assertTrue(state.isEmpty());
+            state.put("key", "null-namespace");
+            state.clear();
+            assertFalse(state.contains("key"));
+            assertTrue(state.isEmpty());
+            ((InternalKvState<?, byte[], ?>) state).setCurrentNamespace(new byte[0]);
+            for (int i = 0; i < 130; i++) {
+                assertEquals("empty-namespace", state.get("key-" + i));
+            }
         }
     }
 

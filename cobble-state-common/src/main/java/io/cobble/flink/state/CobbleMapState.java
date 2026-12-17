@@ -249,15 +249,18 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     protected void clearState(K key, N namespace) throws IOException {
         int bucket = currentBucket();
         byte[] prefix = mapKeyNamespacePrefix(key, namespace);
+        int keyLength = rowKeyBuilder.serializedKeyLength();
         if (mapClear == null) {
-            mapClear = new CobbleMapClear();
+            mapClear =
+                    new CobbleMapClear(
+                            mapKeyLengthStored, namespaceLengthStored, userKeyFixedLength);
         }
         mapClear.clear(
                 db,
                 bucket,
                 STATE_COLUMN_INDEX,
                 prefix,
-                rowKey -> startsWithMapKeyNamespacePrefix(rowKey, prefix),
+                keyLength,
                 mapIterationScanOptions,
                 writeOptions);
     }
@@ -360,11 +363,13 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
 
     private boolean hasAnyEntry(K key, int bucket, N namespace) throws IOException {
         byte[] keyNamespacePrefix = mapKeyNamespacePrefix(key, namespace);
+        int keyLength = rowKeyBuilder.serializedKeyLength();
         DirectScanBounds directScanBounds = prepareDirectScanBounds(keyNamespacePrefix);
         EmptyCheckProbeResult fastResult =
                 probeAnyEntryFast(
                         bucket,
                         keyNamespacePrefix,
+                        keyLength,
                         directScanBounds.startKeyBuffer,
                         directScanBounds.startKeyLength,
                         directScanBounds.endKeyBuffer,
@@ -375,6 +380,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         return hasAnyEntrySlowPath(
                 bucket,
                 keyNamespacePrefix,
+                keyLength,
                 directScanBounds.startKeyBuffer,
                 directScanBounds.startKeyLength,
                 directScanBounds.endKeyBuffer,
@@ -384,6 +390,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     private EmptyCheckProbeResult probeAnyEntryFast(
             int bucket,
             byte[] keyNamespacePrefix,
+            int keyLength,
             ByteBuffer startKeyInclusive,
             int startKeyLength,
             ByteBuffer endKeyExclusive,
@@ -407,7 +414,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                 return EmptyCheckProbeResult.UNKNOWN;
             }
             ByteBuffer rowKey = row.getKey();
-            if (startsWithMapKeyNamespacePrefix(rowKey, keyNamespacePrefix)) {
+            if (startsWithMapKeyNamespacePrefix(rowKey, keyNamespacePrefix, keyLength)) {
                 return EmptyCheckProbeResult.PRESENT;
             }
             if (isDefinitelyOutsideMapKeyNamespacePrefix(rowKey, keyNamespacePrefix)) {
@@ -420,6 +427,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     private boolean hasAnyEntrySlowPath(
             int bucket,
             byte[] keyNamespacePrefix,
+            int keyLength,
             ByteBuffer startKeyInclusive,
             int startKeyLength,
             ByteBuffer endKeyExclusive,
@@ -437,10 +445,9 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                 if (row == null) {
                     return false;
                 }
-                if (!startsWithMapKeyNamespacePrefix(row.getKey(), keyNamespacePrefix)) {
-                    return false;
+                if (startsWithMapKeyNamespacePrefix(row.getKey(), keyNamespacePrefix, keyLength)) {
+                    return true;
                 }
-                return true;
             }
         }
     }
@@ -526,6 +533,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
             TypeSerializer<DUV> deserializedUserValueSerializer)
             throws IOException {
         byte[] keyNamespacePrefix = mapKeyNamespacePrefix(key, namespace);
+        int keyLength = rowKeyBuilder.serializedKeyLength();
         LinkedHashMap<DUK, DUV> entries = new LinkedHashMap<>();
         // Queryable state provides a freshly duplicated serializer per invocation. Keep both its
         // null-prefix adapter and input view local to this scan and reuse them across rows.
@@ -541,16 +549,14 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                         directScanBounds.endKeyBuffer,
                         directScanBounds.endKeyLength,
                         mapIterationScanOptions)) {
-            boolean done = false;
-            while (!done) {
+            while (true) {
                 DirectScanRow row = cursor.nextRow();
                 if (row == null) {
                     break;
                 }
                 ByteBuffer rowKey = row.getKey();
-                if (!startsWithMapKeyNamespacePrefix(rowKey, keyNamespacePrefix)) {
-                    done = true;
-                    break;
+                if (!startsWithMapKeyNamespacePrefix(rowKey, keyNamespacePrefix, keyLength)) {
+                    continue;
                 }
                 DUK userKey =
                         deserializeUserKey(
@@ -627,12 +633,15 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     }
 
     /** Checks map-entry row shape by separator + encoded key/namespace lengths. */
-    private boolean startsWithMapKeyNamespacePrefix(ByteBuffer rowKey, byte[] keyNamespacePrefix) {
-        if (rowKey.limit() <= keyNamespacePrefix.length
-                || rowKey.get(keyNamespacePrefix.length) != 0) {
-            return false;
-        }
-        return keyNamespaceShapeMatches(rowKey.limit(), keyNamespacePrefix.length, rowKey);
+    private boolean startsWithMapKeyNamespacePrefix(
+            ByteBuffer rowKey, byte[] keyNamespacePrefix, int keyLength) {
+        return CobbleMapKeyScope.matches(
+                rowKey,
+                keyNamespacePrefix.length,
+                keyLength,
+                mapKeyLengthStored,
+                namespaceLengthStored,
+                userKeyFixedLength);
     }
 
     private static boolean isDefinitelyOutsideMapKeyNamespacePrefix(
@@ -648,37 +657,6 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
             }
         }
         return rowKey.get(prefixLength) != 0;
-    }
-
-    private static int readTrailingInt(ByteBuffer bytes, int fromEnd) {
-        int start = bytes.limit() - fromEnd;
-        return ((bytes.get(start) & 0xFF) << 24)
-                | ((bytes.get(start + 1) & 0xFF) << 16)
-                | ((bytes.get(start + 2) & 0xFF) << 8)
-                | (bytes.get(start + 3) & 0xFF);
-    }
-
-    private boolean keyNamespaceShapeMatches(
-            int rowKeyLength, int keyNamespacePrefixLength, ByteBuffer rowKey) {
-        if (rowKeyLength < keyNamespacePrefixLength + 1 + mapRowTrailerBytes) {
-            return false;
-        }
-        if (!mapKeyLengthStored && !namespaceLengthStored) {
-            return true;
-        }
-        if (mapKeyLengthStored && namespaceLengthStored) {
-            int keyLength = readTrailingInt(rowKey, Integer.BYTES * 2);
-            int namespaceLength = readTrailingInt(rowKey, Integer.BYTES);
-            return keyLength >= 0
-                    && namespaceLength >= 0
-                    && keyLength + namespaceLength == keyNamespacePrefixLength;
-        }
-        if (mapKeyLengthStored) {
-            int keyLength = readTrailingInt(rowKey, Integer.BYTES);
-            return keyLength >= 0 && keyLength <= keyNamespacePrefixLength;
-        }
-        int namespaceLength = readTrailingInt(rowKey, Integer.BYTES);
-        return namespaceLength >= 0 && namespaceLength <= keyNamespacePrefixLength;
     }
 
     private DirectScanBounds prepareDirectScanBounds(byte[] keyNamespacePrefix) {
@@ -906,9 +884,9 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                             continue;
                         }
                     }
-                    if (!startsWithMapKeyNamespacePrefix(rowKey, keyNamespacePrefix)) {
-                        finish();
-                        return;
+                    if (!startsWithMapKeyNamespacePrefix(
+                            rowKey, keyNamespacePrefix, serializedKey.length)) {
+                        continue;
                     }
                     nextItem = rowDecoder.decode(row, rowKey, keyNamespacePrefix.length);
                     nextRowKey = rowKey;

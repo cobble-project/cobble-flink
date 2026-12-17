@@ -141,6 +141,11 @@ final class CobbleStateKeySerializer {
             return output.getCopyOfBuffer();
         }
 
+        /** Length of the state key in the most recently built prefix, excluding the namespace. */
+        int serializedKeyLength() {
+            return afterKeyMark;
+        }
+
         byte[] sharedBuffer() {
             return output.getSharedBuffer();
         }

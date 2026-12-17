@@ -94,8 +94,9 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
         private final ThreadLocal<TypeSerializer<UV>> mapValueSerializers;
         private final int userKeyFixedLength;
         private final int trailerBytes;
-        private final ThreadLocal<CobbleMapClear> mapClears =
-                ThreadLocal.withInitial(CobbleMapClear::new);
+        private final boolean keyLengthStored;
+        private final boolean namespaceLengthStored;
+        private final ThreadLocal<CobbleMapClear> mapClears;
 
         private MapAccess(
                 Db db,
@@ -121,15 +122,22 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
             this.userKeyFixedLength = CobbleStateKeySerializer.maybeFixedLength(userKeySerializer);
             int keyLength = CobbleStateKeySerializer.maybeFixedLength(keySerializer);
             int namespaceLength = CobbleStateKeySerializer.maybeFixedLength(namespaceSerializer);
-            boolean keyLengthStored =
+            this.keyLengthStored =
                     CobbleStateKeySerializer.shouldStoreMapKeyLength(
                             keyLength, namespaceLength, userKeyFixedLength);
-            boolean namespaceLengthStored =
+            this.namespaceLengthStored =
                     CobbleStateKeySerializer.shouldStoreMapNamespaceLength(
                             keyLength, namespaceLength, userKeyFixedLength);
             this.trailerBytes =
                     (keyLengthStored ? Integer.BYTES : 0)
                             + (namespaceLengthStored ? Integer.BYTES : 0);
+            this.mapClears =
+                    ThreadLocal.withInitial(
+                            () ->
+                                    new CobbleMapClear(
+                                            keyLengthStored,
+                                            namespaceLengthStored,
+                                            userKeyFixedLength));
         }
 
         @Override
@@ -282,6 +290,7 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
 
         private void clearMap(StateRequest<?, ?, ?, ?> request) throws Exception {
             byte[] prefix = mapPrefix(request);
+            int keyLength = serializedKeyLength();
             mapClears
                     .get()
                     .clear(
@@ -289,7 +298,7 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
                             bucket(request),
                             STATE_COLUMN_INDEX,
                             prefix,
-                            null,
+                            keyLength,
                             scanOptions,
                             writeOptions);
         }

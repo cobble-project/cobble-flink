@@ -8,22 +8,30 @@ import io.cobble.structured.ScanOptions;
 import io.cobble.structured.WriteOptions;
 
 import java.nio.ByteBuffer;
-import java.util.function.Predicate;
 
 /** Thread-confined, reusable bounded clear operation for synchronous and asynchronous maps. */
 final class CobbleMapClear {
     private static final int BATCH_ROWS = 128;
 
+    private final boolean keyLengthStored;
+    private final boolean namespaceLengthStored;
+    private final int userKeyFixedLength;
     private final DirectDeleteBatch deletes = new DirectDeleteBatch(4096);
     private ByteBuffer start = ByteBuffer.allocateDirect(128);
     private ByteBuffer end = ByteBuffer.allocateDirect(128);
+
+    CobbleMapClear(boolean keyLengthStored, boolean namespaceLengthStored, int userKeyFixedLength) {
+        this.keyLengthStored = keyLengthStored;
+        this.namespaceLengthStored = namespaceLengthStored;
+        this.userKeyFixedLength = userKeyFixedLength;
+    }
 
     void clear(
             Db db,
             int bucket,
             int column,
             byte[] prefix,
-            Predicate<ByteBuffer> keyFilter,
+            int keyLength,
             ScanOptions scanOptions,
             WriteOptions writeOptions) {
         start = bound(start, prefix, (byte) 0);
@@ -40,7 +48,13 @@ final class CobbleMapClear {
                 }
                 for (int i = 0; i < rows.size(); i++) {
                     ByteBuffer key = rows.get(i).getKey();
-                    if (keyFilter == null || keyFilter.test(key)) {
+                    if (CobbleMapKeyScope.matches(
+                            key,
+                            prefix.length,
+                            keyLength,
+                            keyLengthStored,
+                            namespaceLengthStored,
+                            userKeyFixedLength)) {
                         deletes.delete(key, key.remaining());
                     }
                 }
