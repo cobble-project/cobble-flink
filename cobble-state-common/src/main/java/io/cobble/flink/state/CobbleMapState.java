@@ -24,7 +24,6 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.AbstractMap;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -32,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.BiConsumer;
 
 /** Cobble-backed {@link org.apache.flink.api.common.state.MapState}. */
 final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<UK, UV>>
@@ -122,15 +122,20 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     @Override
     public void put(UK userKey, UV userValue) throws IOException {
         Preconditions.checkNotNull(userKey, "MapState user key must not be null.");
+        CobbleStateKeySerializer.DirectBufferSlice directKey =
+                directMapEntryRowKey(currentKey(), currentNamespace(), userKeySerializer, userKey);
+        putEntry(currentBucket(), directKey, userValue);
+    }
+
+    private void putEntry(int bucket, CobbleStateKeySerializer.DirectBufferSlice directKey, UV userValue)
+            throws IOException {
         // userValue may legitimately be null: Flink/RocksDB MapState semantics distinguish a
         // present-null entry from an absent one; both surface as null from get(...) but
         // contains(...) returns true for present-null.
-        CobbleStateKeySerializer.DirectBufferSlice directKey =
-                directMapEntryRowKey(currentKey(), currentNamespace(), userKeySerializer, userKey);
         CobbleStateKeySerializer.DirectBufferSlice directValue =
                 MapValueCodec.encode(directValueSerializer, userValueRowCodec, userValue);
         db.putDirectWithOptions(
-                currentBucket(),
+                bucket,
                 directKey.buffer(),
                 directKey.length(),
                 STATE_COLUMN_INDEX,
@@ -276,22 +281,56 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     private Iterator<Map.Entry<UK, UV>> streamEntries(K key, int bucket, N namespace)
             throws IOException {
         MapValueDecoder<UV> valueDecoder = new MapValueDecoder<>(userValueSerializer);
+        // Entries can outlive the cursor. Share its immutable prefix, not a borrowed row buffer.
+        ScanPrefix prefix = scanPrefix(key, namespace);
+        BiConsumer<UK, UV> writer =
+                (userKey, value) -> {
+                    Preconditions.checkState(!iterationClosed, "Cobble map state is closed.");
+                    try {
+                        CobbleStateKeySerializer.DirectBufferSlice directKey =
+                                directRowKeyBuilder.buildMapKeyFromPrefix(
+                                        prefix.bytes, prefix.keyLength, userKeySerializer, userKey);
+                        putEntry(bucket, directKey, value);
+                    } catch (IOException e) {
+                        throw new IllegalStateException(
+                                "Failed to update Cobble map row for state '" + columnFamily + "'.",
+                                e);
+                    }
+                };
         return streamRows(
-                key,
                 bucket,
-                namespace,
+                prefix,
                 (row, rowKey, keyNamespacePrefixLength) ->
-                        new AbstractMap.SimpleImmutableEntry<>(
+                        new WriteThroughEntry<>(
                                 deserializeUserKey(
                                         userKeySerializer, rowKey, keyNamespacePrefixLength),
-                                valueDecoder.decode(row)));
+                                valueDecoder.decode(row),
+                                writer));
+    }
+
+    private static final class WriteThroughEntry<K, V> extends AbstractMap.SimpleEntry<K, V> {
+        private static final long serialVersionUID = 1L;
+        private transient BiConsumer<K, V> writer;
+
+        private WriteThroughEntry(K key, V value, BiConsumer<K, V> writer) {
+            super(key, value);
+            this.writer = writer;
+        }
+
+        @Override
+        public V setValue(V value) {
+            Preconditions.checkState(writer != null, "Map entry is no longer writable.");
+            // Interval joins mutate the existing list in place, so even the same object must
+            // be written back. Update the local value only after the write succeeds.
+            writer.accept(getKey(), value);
+            return super.setValue(value);
+        }
     }
 
     private Iterator<UK> streamKeys(K key, int bucket, N namespace) throws IOException {
         return streamRows(
-                key,
                 bucket,
-                namespace,
+                scanPrefix(key, namespace),
                 (ignored, rowKey, keyNamespacePrefixLength) ->
                         deserializeUserKey(userKeySerializer, rowKey, keyNamespacePrefixLength));
     }
@@ -299,24 +338,27 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     private Iterator<UV> streamValues(K key, int bucket, N namespace) throws IOException {
         MapValueDecoder<UV> valueDecoder = new MapValueDecoder<>(userValueSerializer);
         return streamRows(
-                key,
                 bucket,
-                namespace,
+                scanPrefix(key, namespace),
                 (row, ignoredKey, ignoredPrefixLength) -> valueDecoder.decode(row));
     }
 
-    private <T> Iterator<T> streamRows(
-            K key, int bucket, N namespace, MapRowDecoder<T> rowDecoder) throws IOException {
+    private ScanPrefix scanPrefix(K key, N namespace) throws IOException {
         Preconditions.checkState(!iterationClosed, "Cobble map state is closed.");
         DataOutputSerializer scope = new DataOutputSerializer(128);
         keySerializer.serialize(key, scope);
-        byte[] serializedKey = scope.getCopyOfBuffer();
+        // Capture the boundary before appending the namespace; neither part needs a separate copy.
+        int keyLength = scope.length();
         if (namespace != null) {
             namespaceSerializer.serialize(namespace, scope);
         }
-        byte[] keyNamespacePrefix = scope.getCopyOfBuffer();
+        return new ScanPrefix(scope.getCopyOfBuffer(), keyLength);
+    }
+
+    private <T> Iterator<T> streamRows(
+            int bucket, ScanPrefix prefix, MapRowDecoder<T> rowDecoder) {
         StreamingMapIterator<T> iterator =
-                new StreamingMapIterator<>(bucket, serializedKey, keyNamespacePrefix, rowDecoder);
+                new StreamingMapIterator<>(bucket, prefix, rowDecoder);
         iterator.openCursor();
         return iterator;
     }
@@ -455,7 +497,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     @Override
     void pauseCursorsForKey(byte[] selectedKey) {
         for (StreamingMapIterator<?> iterator : new ArrayList<>(activeIterators)) {
-            if (!Arrays.equals(iterator.serializedKey, selectedKey)) {
+            if (!iterator.prefix.matchesKey(selectedKey)) {
                 iterator.pause();
             }
         }
@@ -476,7 +518,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         }
         byte[] selectedNamespace = output.getCopyOfBuffer();
         for (StreamingMapIterator<?> iterator : new ArrayList<>(activeIterators)) {
-            if (!Arrays.equals(iterator.serializedNamespace, selectedNamespace)) {
+            if (!iterator.prefix.matchesNamespace(selectedNamespace)) {
                 iterator.pause();
             }
         }
@@ -750,13 +792,47 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         }
     }
 
+    /**
+     * The part of a map row key shared by all entries in one iterator:
+     * {@code [state key][namespace]}. The separator, map user key and length trailer are not
+     * included. {@code keyLength} is the byte offset where the namespace starts.
+     *
+     * <p>The cursor uses these bytes for scan bounds. Entries reuse them for {@code setValue()}
+     * even after the backend selects another key or the native scan buffer is recycled.
+     */
+    private static final class ScanPrefix {
+        private final byte[] bytes;
+        private final int keyLength;
+
+        private ScanPrefix(byte[] bytes, int keyLength) {
+            this.bytes = bytes;
+            this.keyLength = keyLength;
+        }
+
+        private boolean matchesKey(byte[] key) {
+            return key.length == keyLength && matchesAt(0, key);
+        }
+
+        private boolean matchesNamespace(byte[] namespace) {
+            return namespace.length == bytes.length - keyLength && matchesAt(keyLength, namespace);
+        }
+
+        // Only used when selecting a key or namespace to decide whether to pause the cursor.
+        private boolean matchesAt(int offset, byte[] expected) {
+            for (int i = 0; i < expected.length; i++) {
+                if (bytes[offset + i] != expected[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
     /** Shared cursor lifecycle and batch traversal for all MapState streaming projections. */
     private final class StreamingMapIterator<T> implements Iterator<T> {
         private DirectScanCursor cursor;
         private final int bucket;
-        private final byte[] serializedKey;
-        private final byte[] serializedNamespace;
-        private final byte[] keyNamespacePrefix;
+        private final ScanPrefix prefix;
         private final MapRowDecoder<T> rowDecoder;
 
         private DirectScanBatch currentBatch;
@@ -766,26 +842,20 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         private boolean finished;
         private ByteBuffer nextRowKey;
         private ByteBuffer lastReturnedKey;
+        private WriteThroughEntry<?, ?> lastReturnedEntry;
         private byte[] resumeKey;
         private boolean skipResumeKey;
         private boolean canRemove;
 
-        private StreamingMapIterator(
-                int bucket,
-                byte[] serializedKey,
-                byte[] keyNamespacePrefix,
-                MapRowDecoder<T> rowDecoder) {
+        private StreamingMapIterator(int bucket, ScanPrefix prefix, MapRowDecoder<T> rowDecoder) {
             this.bucket = bucket;
-            this.serializedKey = serializedKey;
-            this.serializedNamespace =
-                    Arrays.copyOfRange(keyNamespacePrefix, serializedKey.length, keyNamespacePrefix.length);
-            this.keyNamespacePrefix = keyNamespacePrefix;
+            this.prefix = prefix;
             this.rowDecoder = rowDecoder;
         }
 
         private void openCursor() {
             Preconditions.checkState(!iterationClosed, "Cobble map state is closed.");
-            DirectScanBounds bounds = prepareDirectScanBounds(keyNamespacePrefix);
+            DirectScanBounds bounds = prepareDirectScanBounds(prefix.bytes);
             int startLength = bounds.startKeyLength;
             if (resumeKey != null) {
                 directScanStartBuffer = ensureCapacity(directScanStartBuffer, resumeKey.length);
@@ -828,6 +898,9 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                 throw new NoSuchElementException("No more map entries.");
             }
             T result = nextItem;
+            if (result instanceof WriteThroughEntry) {
+                lastReturnedEntry = (WriteThroughEntry<?, ?>) result;
+            }
             lastReturnedKey = nextRowKey;
             resumeKey = null;
             nextRowKey = null;
@@ -851,6 +924,10 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                     delete(bucket, resumeKey);
                 }
                 canRemove = false;
+                if (lastReturnedEntry != null) {
+                    lastReturnedEntry.writer = null;
+                    lastReturnedEntry = null;
+                }
                 if (finished) {
                     resumeKey = null;
                 }
@@ -884,11 +961,10 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                             continue;
                         }
                     }
-                    if (!startsWithMapKeyNamespacePrefix(
-                            rowKey, keyNamespacePrefix, serializedKey.length)) {
+                    if (!startsWithMapKeyNamespacePrefix(rowKey, prefix.bytes, prefix.keyLength)) {
                         continue;
                     }
-                    nextItem = rowDecoder.decode(row, rowKey, keyNamespacePrefix.length);
+                    nextItem = rowDecoder.decode(row, rowKey, prefix.bytes.length);
                     nextRowKey = rowKey;
                     hasNextItem = true;
                     return;

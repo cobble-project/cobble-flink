@@ -240,12 +240,28 @@ final class CobbleStateKeySerializer {
                 throws IOException {
             ensureKeySerialized(key);
             ensureNamespaceSerialized(namespace);
-            ensureMapKeyLayout(userKeySerializer);
             outputStream.setPosition(afterKeyMark + namespaceLength);
+            return appendMapUserKey(afterKeyMark, namespaceLength, userKeySerializer, userKey);
+        }
+
+        <UK> DirectBufferSlice buildMapKeyFromPrefix(
+                byte[] prefix, int keyLength, TypeSerializer<UK> userKeySerializer, UK userKey)
+                throws IOException {
+            // The captured prefix replaces the buffer contents, invalidating the object-key cache.
+            afterKeyMark = 0;
+            outputStream.clear();
+            outputStream.write(prefix, 0, prefix.length);
+            return appendMapUserKey(keyLength, prefix.length - keyLength, userKeySerializer, userKey);
+        }
+
+        private <UK> DirectBufferSlice appendMapUserKey(
+                int keyLength, int namespaceLength, TypeSerializer<UK> userKeySerializer, UK userKey)
+                throws IOException {
+            ensureMapKeyLayout(userKeySerializer);
             outputView.writeByte(0);
             userKeySerializer.serialize(userKey, outputView);
             if (mapKeyLengthStored) {
-                outputView.writeInt(afterKeyMark);
+                outputView.writeInt(keyLength);
             }
             if (mapNamespaceLengthStored) {
                 outputView.writeInt(namespaceLength);

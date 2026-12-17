@@ -14,6 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -4564,31 +4566,143 @@ class CobbleStateBackendTest {
     }
 
     @Test
-    void mapStateIteratorCanBeAbandonedAndEntriesStayImmutable(@TempDir Path tempDir)
-            throws Exception {
+    void mapStateEntryWritesThroughUntilBackendCloses(@TempDir Path tempDir) throws Exception {
         try (TestBackendContext context =
                 createBackendContext(tempDir, false, null, MemorySize.ofMebiBytes(1))) {
             CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
-            MapState<String, String> state =
-                    backend.getPartitionedState(
-                            "iter-immutable-ns",
-                            StringSerializer.INSTANCE,
-                            new MapStateDescriptor<>(
-                                    "iter-immutable-map",
-                                    StringSerializer.INSTANCE,
-                                    StringSerializer.INSTANCE));
             backend.setCurrentKey(3);
+            MapState<String, String> state = mapState(backend, "write-through", "ns");
             state.put("k", "v");
 
             Iterator<Map.Entry<String, String>> it = state.iterator();
             assertTrue(it.hasNext());
             Map.Entry<String, String> entry = it.next();
-            assertThrows(UnsupportedOperationException.class, () -> entry.setValue("v2"));
-            assertThrows(UnsupportedOperationException.class, () -> entry.setValue(null));
+            assertEquals("v", entry.setValue("v2"));
+            assertEquals("v2", entry.getValue());
+            assertEquals("v2", state.get("k"));
+            assertEquals("v2", entry.setValue(null));
+            assertTrue(state.contains("k"));
+            assertNull(state.get("k"));
+            assertNull(entry.setValue("v3"));
+            assertEquals("v3", state.get("k"));
             context.close();
+            assertThrows(IllegalStateException.class, () -> entry.setValue("closed"));
             assertFalse(it.hasNext());
             assertThrows(NoSuchElementException.class, it::next);
             assertThrows(IllegalStateException.class, it::remove);
+        }
+    }
+
+    @Test
+    void mapStateEntryWritesBackInPlaceChangesAndCannotReviveRemovedRow(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context = createBackendContext(tempDir, false, null)) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            backend.setCurrentKey(1);
+            MapState<String, List<Integer>> state =
+                    backend.getPartitionedState(
+                            "ns",
+                            StringSerializer.INSTANCE,
+                            new MapStateDescriptor<>(
+                                    "join-cache",
+                                    StringSerializer.INSTANCE,
+                                    new ListSerializer<>(IntSerializer.INSTANCE)));
+            state.put("a", Arrays.asList(1, 2));
+            state.put("b", Collections.singletonList(3));
+            Iterator<Map.Entry<String, List<Integer>>> it = state.entries().iterator();
+            Map.Entry<String, List<Integer>> entry = it.next();
+            assertTrue(it.hasNext());
+            List<Integer> rows = entry.getValue();
+            rows.set(1, 42);
+            assertSame(rows, entry.setValue(rows));
+            assertEquals(Arrays.asList(1, 42), state.get("a"));
+            it.remove();
+            assertThrows(IllegalStateException.class, () -> entry.setValue(rows));
+            assertFalse(state.contains("a"));
+            assertEquals("b", it.next().getKey());
+            assertEquals(Collections.singletonList(3), state.get("b"));
+        }
+    }
+
+    @Test
+    void mapStateEntryReusesSerializedNamespaceForWriteBack(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context = createBackendContext(tempDir, false, null)) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            backend.setCurrentKey(1);
+            byte[] namespace = {1};
+            BytePrimitiveArraySerializer serializer = spy(BytePrimitiveArraySerializer.INSTANCE);
+            MapState<String, String> state =
+                    backend.getPartitionedState(
+                            namespace,
+                            serializer,
+                            new MapStateDescriptor<>("entry-prefix", String.class, String.class));
+            state.put("k", "original");
+            clearInvocations(serializer);
+
+            Iterator<Map.Entry<String, String>> it = state.entries().iterator();
+            Map.Entry<String, String> entry = it.next();
+            assertFalse(it.hasNext());
+            namespace[0] = 2;
+            assertEquals("original", entry.setValue("changed"));
+            assertEquals("changed", entry.setValue("updated"));
+            verify(serializer).serialize(any(byte[].class), any(DataOutputView.class));
+            verify(serializer, never()).copy(any(byte[].class));
+
+            assertFalse(state.contains("k"));
+            namespace[0] = 1;
+            assertEquals("updated", state.get("k"));
+        }
+    }
+
+    @Test
+    void mapEntryPrefixPreservesVariableLengthsAndInvalidatesCachedKey() throws Exception {
+        StringSerializer serializer = StringSerializer.INSTANCE;
+        CobbleStateKeySerializer.ReusableSerializedKeyBuilder<String, String> heap =
+                new CobbleStateKeySerializer.ReusableSerializedKeyBuilder<>(
+                        serializer, serializer, 16);
+        CobbleStateKeySerializer.ReusableSerializedDirectKeyBuilder<String, String> direct =
+                new CobbleStateKeySerializer.ReusableSerializedDirectKeyBuilder<>(
+                        serializer, serializer, 16);
+        direct.buildMapKeyNamespaceAndUserKey("current", serializer, "first", "ns");
+        byte[] prefix = heap.buildMapKeyNamespacePrefix("old", "other-namespace");
+        CobbleStateKeySerializer.DirectBufferSlice captured =
+                direct.buildMapKeyFromPrefix(prefix, heap.serializedKeyLength(), serializer, "uk");
+        byte[] expected =
+                heap.buildMapKeyNamespaceAndUserKey("old", serializer, "uk", "other-namespace");
+        assertEquals(ByteBuffer.wrap(expected), captured.buffer().duplicate().flip());
+
+        CobbleStateKeySerializer.DirectBufferSlice current =
+                direct.buildMapKeyNamespaceAndUserKey("current", serializer, "next", "ns");
+        byte[] currentKey =
+                heap.buildMapKeyNamespaceAndUserKey("current", serializer, "next", "ns");
+        assertEquals(ByteBuffer.wrap(currentKey), current.buffer().duplicate().flip());
+    }
+
+    @Test
+    void mapStateEntryKeepsOriginalScopeAfterBatchRolloverAndKeyChange(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context = createBackendContext(tempDir, false, null)) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            backend.setCurrentKey(1);
+            MapState<String, String> state = mapState(backend, "entry-scope", "old");
+            for (int i = 0; i < 130; i++) {
+                state.put(String.format("k%03d", i), "original");
+            }
+            Iterator<Map.Entry<String, String>> it = state.iterator();
+            Map.Entry<String, String> first = it.next();
+            while (it.hasNext()) {
+                it.next();
+            }
+            backend.setCurrentKey(2);
+            ((InternalKvState<?, String, ?>) state).setCurrentNamespace("new");
+            state.put(first.getKey(), "other");
+            assertEquals("original", first.setValue("changed"));
+            assertEquals("other", state.get(first.getKey()));
+            backend.setCurrentKey(1);
+            ((InternalKvState<?, String, ?>) state).setCurrentNamespace("old");
+            assertEquals("changed", state.get("k000"));
+            assertEquals("original", state.get("k129"));
         }
     }
 
