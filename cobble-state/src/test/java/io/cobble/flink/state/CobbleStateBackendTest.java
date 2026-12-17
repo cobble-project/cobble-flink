@@ -4568,6 +4568,108 @@ class CobbleStateBackendTest {
             context.close();
             assertFalse(it.hasNext());
             assertThrows(NoSuchElementException.class, it::next);
+            assertThrows(IllegalStateException.class, it::remove);
+        }
+    }
+
+    @Test
+    void mapStateIteratorRemoveAllProjectionsAcrossBatches(@TempDir Path tempDir) throws Exception {
+        try (TestBackendContext context =
+                createBackendContext(tempDir, false, null, MemorySize.ofMebiBytes(1))) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            backend.setCurrentKey(1);
+            for (int projection = 0; projection < 4; projection++) {
+                MapState<String, String> state = mapState(backend, "remove-" + projection, "ns");
+                for (int i = 0; i < 130; i++) {
+                    String key = String.format("k%03d", i);
+                    state.put(key, i == 0 ? null : key);
+                }
+                Iterator<?> iterator = mapProjectionIterator(state, projection);
+                assertThrows(IllegalStateException.class, iterator::remove);
+                assertTrue(iterator.hasNext());
+                assertThrows(IllegalStateException.class, iterator::remove);
+                for (int i = 0; i < 130; i++) {
+                    String key = String.format("k%03d", i);
+                    Object item = iterator.next();
+                    if (projection < 2) {
+                        assertEquals(key, ((Map.Entry<?, ?>) item).getKey());
+                        assertEquals(i == 0 ? null : key, ((Map.Entry<?, ?>) item).getValue());
+                    } else {
+                        assertEquals(projection == 3 && i == 0 ? null : key, item);
+                    }
+                    if (i > 0) {
+                        assertEquals(i < 129, iterator.hasNext());
+                        assertEquals(i < 129, iterator.hasNext());
+                    }
+                    iterator.remove();
+                    assertFalse(state.contains(key));
+                    assertThrows(IllegalStateException.class, iterator::remove);
+                }
+                assertTrue(state.isEmpty());
+                assertTrue(activeMapIterators(state).isEmpty());
+                assertThrows(NoSuchElementException.class, iterator::next);
+                assertThrows(IllegalStateException.class, iterator::remove);
+            }
+        }
+    }
+
+    @Test
+    void mapStateIteratorRemoveUsesCapturedScopeAndResumesSuccessor(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context =
+                createBackendContext(tempDir, false, null, MemorySize.ofMebiBytes(1))) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            for (int projection = 0; projection < 4; projection++) {
+                String name = "remove-scope-" + projection;
+                backend.setCurrentKey(1);
+                MapState<String, String> state = mapState(backend, name, "old");
+                state.put("a", "a");
+                state.put("b", "b");
+                state.put("c", "c");
+                Iterator<?> iterator = mapProjectionIterator(state, projection);
+                iterator.next();
+                assertTrue(iterator.hasNext());
+                backend.setCurrentKey(2);
+                ((InternalKvState<?, String, ?>) state).setCurrentNamespace("new");
+                state.put("a", "other");
+                iterator.remove();
+                assertEquals("other", state.get("a"));
+                Object second = iterator.next();
+                assertEquals("b", projection < 2 ? ((Map.Entry<?, ?>) second).getKey() : second);
+                assertTrue(iterator.hasNext());
+                ((InternalKvState<?, String, ?>) state).setCurrentNamespace("new");
+                iterator.remove();
+                Object third = iterator.next();
+                assertEquals("c", projection < 2 ? ((Map.Entry<?, ?>) third).getKey() : third);
+                assertFalse(iterator.hasNext());
+                assertThrows(NoSuchElementException.class, iterator::next);
+                backend.setCurrentKey(3);
+                iterator.remove();
+                assertThrows(IllegalStateException.class, iterator::remove);
+                backend.setCurrentKey(1);
+                ((InternalKvState<?, String, ?>) state).setCurrentNamespace("old");
+                assertTrue(state.isEmpty());
+                backend.setCurrentKey(2);
+                ((InternalKvState<?, String, ?>) state).setCurrentNamespace("new");
+                assertEquals("other", state.get("a"));
+                assertTrue(activeMapIterators(state).isEmpty());
+            }
+        }
+    }
+
+    private static Iterator<?> mapProjectionIterator(MapState<String, String> state, int projection)
+            throws Exception {
+        switch (projection) {
+            case 0:
+                return state.entries().iterator();
+            case 1:
+                return state.iterator();
+            case 2:
+                return state.keys().iterator();
+            case 3:
+                return state.values().iterator();
+            default:
+                throw new IllegalArgumentException("Unknown projection: " + projection);
         }
     }
 

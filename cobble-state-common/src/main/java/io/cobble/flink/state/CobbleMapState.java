@@ -854,6 +854,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         private ByteBuffer lastReturnedKey;
         private byte[] resumeKey;
         private boolean skipResumeKey;
+        private boolean canRemove;
 
         private StreamingMapIterator(
                 int bucket,
@@ -918,7 +919,26 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
             nextRowKey = null;
             nextItem = null;
             hasNextItem = false;
+            canRemove = true;
             return result;
+        }
+
+        @Override
+        public void remove() {
+            Preconditions.checkState(canRemove, "No map entry available to remove.");
+            Preconditions.checkState(!iterationClosed, "Cobble map state is closed.");
+            // The captured physical key includes the original keyed-state key and namespace.
+            try {
+                saveResumeKey();
+                delete(bucket, resumeKey);
+                canRemove = false;
+                if (finished) {
+                    resumeKey = null;
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException(
+                        "Failed to remove Cobble map row for state '" + columnFamily + "'.", e);
+            }
         }
 
         private void fetchNextItem() {
@@ -985,8 +1005,8 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
                 return;
             }
             finished = true;
-            resumeKey = null;
-            lastReturnedKey = null;
+            // Exhaustion closes the native buffer, but remove() still targets the last next().
+            saveResumeKey();
             releaseCursor();
         }
 
