@@ -4614,6 +4614,85 @@ class CobbleStateBackendTest {
     }
 
     @Test
+    void mapStateClearBatchesPreserveOtherScopesAndAllowReinsert(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context =
+                createBackendContext(tempDir, false, null, MemorySize.ofMebiBytes(1))) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            for (int key : new int[] {1, 256}) {
+                backend.setCurrentKey(key);
+                for (String namespace : new String[] {"ns", "ns-more"}) {
+                    MapState<String, String> state = mapState(backend, "clear-batches", namespace);
+                    for (int i = 0; i < 260; i++) {
+                        state.put("prefix-" + i, i == 0 ? null : "value-" + key);
+                    }
+                }
+            }
+            backend.setCurrentKey(1);
+            MapState<String, String> cleared = mapState(backend, "clear-batches", "ns");
+            cleared.clear();
+            assertTrue(cleared.isEmpty());
+            cleared.clear();
+            cleared.put("prefix-0", "reinserted");
+            assertEquals("reinserted", cleared.get("prefix-0"));
+            cleared.remove("prefix-0");
+            assertFalse(cleared.contains("prefix-0"));
+            List<String> remainingKeys = new ArrayList<>();
+            for (String remainingKey : cleared.keys()) {
+                remainingKeys.add(remainingKey);
+            }
+            assertEquals(Collections.emptyList(), remainingKeys);
+            assertTrue(cleared.isEmpty());
+            for (int key : new int[] {1, 256}) {
+                backend.setCurrentKey(key);
+                for (String namespace : new String[] {"ns", "ns-more"}) {
+                    MapState<String, String> state = mapState(backend, "clear-batches", namespace);
+                    if (key == 1 && namespace.equals("ns")) {
+                        assertTrue(state.isEmpty());
+                    } else {
+                        int count = 0;
+                        for (Map.Entry<String, String> ignored : state.entries()) {
+                            count++;
+                        }
+                        assertEquals(260, count);
+                        assertTrue(state.contains("prefix-0"));
+                        assertNull(state.get("prefix-0"));
+                        assertEquals("value-" + key, state.get("prefix-259"));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void singleRowStateClearPreservesOtherNamespacesAndAllowsReinsert(@TempDir Path tempDir)
+            throws Exception {
+        try (TestBackendContext context =
+                createBackendContext(tempDir, false, null, MemorySize.ofMebiBytes(1))) {
+            CobbleKeyedStateBackend<Integer> backend = context.cobbleBackend;
+            backend.setCurrentKey(1);
+            for (String namespace : new String[] {"ns", "ns-more"}) {
+                valueState(backend, "clear-value", namespace).update(namespace);
+                listState(backend, "clear-list", namespace).add(namespace);
+            }
+            valueState(backend, "clear-value", "ns").clear();
+            listState(backend, "clear-list", "ns").clear();
+            assertNull(valueState(backend, "clear-value", "ns").value());
+            assertNull(listState(backend, "clear-list", "ns").get());
+            assertEquals("ns-more", valueState(backend, "clear-value", "ns-more").value());
+            assertEquals(
+                    Collections.singletonList("ns-more"),
+                    toList(listState(backend, "clear-list", "ns-more").get()));
+            valueState(backend, "clear-value", "ns").update("new");
+            listState(backend, "clear-list", "ns").add("new");
+            assertEquals("new", valueState(backend, "clear-value", "ns").value());
+            assertEquals(
+                    Collections.singletonList("new"),
+                    toList(listState(backend, "clear-list", "ns").get()));
+        }
+    }
+
+    @Test
     void mapStateIteratorRemoveUsesCapturedScopeAndResumesSuccessor(@TempDir Path tempDir)
             throws Exception {
         try (TestBackendContext context =

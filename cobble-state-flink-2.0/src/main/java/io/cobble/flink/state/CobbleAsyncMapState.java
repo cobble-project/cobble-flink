@@ -94,6 +94,8 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
         private final ThreadLocal<TypeSerializer<UV>> mapValueSerializers;
         private final int userKeyFixedLength;
         private final int trailerBytes;
+        private final ThreadLocal<CobbleMapClear> mapClears =
+                ThreadLocal.withInitial(CobbleMapClear::new);
 
         private MapAccess(
                 Db db,
@@ -280,19 +282,16 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
 
         private void clearMap(StateRequest<?, ?, ?, ?> request) throws Exception {
             byte[] prefix = mapPrefix(request);
-            byte[] start = append(prefix, (byte) 0x00);
-            byte[] end = append(prefix, (byte) 0x01);
-            List<byte[]> keys = new ArrayList<>();
-            try (ScanCursor cursor = db.scanWithOptions(bucket(request), start, end, scanOptions)) {
-                for (Row row : cursor) {
-                    if (startsWith(row.getKey(), start)) {
-                        keys.add(Arrays.copyOf(row.getKey(), row.getKey().length));
-                    }
-                }
-            }
-            for (byte[] key : keys) {
-                delete(bucket(request), key);
-            }
+            mapClears
+                    .get()
+                    .clear(
+                            db,
+                            bucket(request),
+                            STATE_COLUMN_INDEX,
+                            prefix,
+                            null,
+                            scanOptions,
+                            writeOptions);
         }
 
         private byte[] encodeMapValue(UV value) throws Exception {
@@ -319,6 +318,7 @@ final class CobbleAsyncMapState<K, N, UK, UV> extends AbstractMapState<K, N, UK,
 
         @Override
         public void close() {
+            mapClears.remove();
             userKeySerializers.remove();
             mapValueSerializers.remove();
             super.close();

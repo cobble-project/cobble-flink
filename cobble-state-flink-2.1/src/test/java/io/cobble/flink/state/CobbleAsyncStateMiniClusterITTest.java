@@ -34,6 +34,64 @@ import java.util.Map;
 class CobbleAsyncStateMiniClusterITTest {
 
     @Test
+    void clearsMapAcrossBatchesAndReinserts(@TempDir Path tempDirectory) throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(
+                CobbleOptions.LOCAL_DIRECTORIES, tempDirectory.resolve("local").toString());
+        configuration.set(
+                StateBackendOptions.STATE_BACKEND, CobbleStateBackendFactory.class.getName());
+        StreamExecutionEnvironment env =
+                StreamExecutionEnvironment.createLocalEnvironment(configuration);
+        env.setParallelism(1);
+        KeyedStream<Integer, Integer> keyed =
+                env.fromData(1, 11, 1, 11).keyBy(value -> value, BasicTypeInfo.INT_TYPE_INFO);
+        keyed.enableAsyncState();
+        assertThat(keyed.flatMap(new AsyncClearMapFunction()).executeAndCollect(4))
+                .containsExactlyInAnyOrder("1:1", "11:1", "1:2", "11:2");
+    }
+
+    private static final class AsyncClearMapFunction extends RichFlatMapFunction<Integer, String> {
+        private transient MapState<String, Integer> state;
+
+        @Override
+        public void open(OpenContext context) {
+            state =
+                    ((StreamingRuntimeContext) getRuntimeContext())
+                            .getMapState(
+                                    new MapStateDescriptor<>(
+                                            "clear-batches",
+                                            BasicTypeInfo.STRING_TYPE_INFO,
+                                            BasicTypeInfo.INT_TYPE_INFO));
+        }
+
+        @Override
+        public void flatMap(Integer key, Collector<String> output) {
+            state.asyncGet("marker")
+                    .thenAccept(
+                            previous -> {
+                                int next = previous == null ? 1 : previous + 1;
+                                Map<String, Integer> entries = new LinkedHashMap<>();
+                                for (int i = 0; i < 300; i++) {
+                                    entries.put("prefix-" + i, i == 0 ? null : i);
+                                }
+                                state.asyncPutAll(entries)
+                                        .thenCompose(ignored -> state.asyncClear())
+                                        .thenCompose(ignored -> state.asyncIsEmpty())
+                                        .thenCompose(
+                                                empty -> {
+                                                    if (!empty) {
+                                                        throw new AssertionError(
+                                                                "Map clear left entries behind.");
+                                                    }
+                                                    return state.asyncPut("marker", next);
+                                                })
+                                        .thenCompose(ignored -> state.asyncGet("marker"))
+                                        .thenAccept(value -> output.collect(key + ":" + value));
+                            });
+        }
+    }
+
+    @Test
     void executesAsyncValueAndMapState(@TempDir Path tempDirectory) throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(

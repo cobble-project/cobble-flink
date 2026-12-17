@@ -2,10 +2,7 @@ package io.cobble.flink.state;
 
 import io.cobble.flink.common.CobbleStateDescriptor;
 import io.cobble.structured.Db;
-import io.cobble.structured.DirectScanCursor;
 import io.cobble.structured.ReadOptions;
-import io.cobble.structured.ScanCursor;
-import io.cobble.structured.ScanOptions;
 import io.cobble.structured.WriteOptions;
 
 import org.apache.flink.api.common.state.StateTtlConfig;
@@ -34,7 +31,6 @@ abstract class AbstractCobbleState<K, N, V> implements InternalKvState<K, N, V>,
     protected final CobbleStateKeySerializer.ReusableSerializedDirectKeyBuilder<K, N>
             directRowKeyBuilder;
     protected final ReadOptions readOptions;
-    protected final ScanOptions scanOptions;
     protected final WriteOptions writeOptions;
     protected final CobbleStateKeySerializer.ReusableDirectValueSerializer directValueSerializer;
     protected final CobbleStateKeySerializer.ReusableDirectValueDeserializer
@@ -69,7 +65,6 @@ abstract class AbstractCobbleState<K, N, V> implements InternalKvState<K, N, V>,
                 new CobbleStateKeySerializer.ReusableSerializedDirectKeyBuilder<>(
                         keySerializer, namespaceSerializer, 128);
         this.readOptions = ReadOptions.defaultsInFamily(columnFamily);
-        this.scanOptions = ScanOptions.defaults().columnFamily(columnFamily);
         this.writeOptions = createWriteOptions(columnFamily, ttlConfig);
         this.directValueSerializer =
                 new CobbleStateKeySerializer.ReusableDirectValueSerializer(256);
@@ -140,13 +135,6 @@ abstract class AbstractCobbleState<K, N, V> implements InternalKvState<K, N, V>,
         return rowKeyBuilder.buildKeyAndNamespace(key, namespace);
     }
 
-    protected final <UK> byte[] mapEntryRowKey(
-            K key, N namespace, TypeSerializer<UK> userKeySerializer, UK userKey)
-            throws IOException {
-        return rowKeyBuilder.buildMapKeyNamespaceAndUserKey(
-                key, userKeySerializer, userKey, namespace);
-    }
-
     protected final <UK> CobbleStateKeySerializer.DirectBufferSlice directMapEntryRowKey(
             K key, N namespace, TypeSerializer<UK> userKeySerializer, UK userKey)
             throws IOException {
@@ -176,32 +164,18 @@ abstract class AbstractCobbleState<K, N, V> implements InternalKvState<K, N, V>,
     }
 
     protected final void delete(K key, N namespace) throws IOException {
-        db.deleteWithOptions(
-                bucketForKey(key), rowKey(key, namespace), STATE_COLUMN_INDEX, writeOptions);
+        CobbleStateKeySerializer.DirectBufferSlice directKey =
+                directRowKeyBuilder.buildKeyAndNamespace(key, namespace);
+        db.deleteDirectWithOptions(
+                bucketForKey(key),
+                directKey.buffer(),
+                directKey.length(),
+                STATE_COLUMN_INDEX,
+                writeOptions);
     }
 
     protected final void delete(int bucket, byte[] rowKey) throws IOException {
         db.deleteWithOptions(bucket, rowKey, STATE_COLUMN_INDEX, writeOptions);
-    }
-
-    protected final ScanCursor scanRows(
-            int bucket, byte[] startKeyInclusive, byte[] endKeyExclusive) {
-        return db.scanWithOptions(bucket, startKeyInclusive, endKeyExclusive, scanOptions);
-    }
-
-    protected final DirectScanCursor scanDirectRows(
-            int bucket,
-            ByteBuffer startKeyInclusive,
-            int startKeyLength,
-            ByteBuffer endKeyExclusive,
-            int endKeyLength) {
-        return db.scanDirectWithOptions(
-                bucket,
-                startKeyInclusive,
-                startKeyLength,
-                endKeyExclusive,
-                endKeyLength,
-                scanOptions);
     }
 
     protected void clearState(K key, N namespace) throws IOException {
@@ -234,7 +208,6 @@ abstract class AbstractCobbleState<K, N, V> implements InternalKvState<K, N, V>,
             return;
         }
         writeOptions.close();
-        scanOptions.close();
         readOptions.close();
     }
 

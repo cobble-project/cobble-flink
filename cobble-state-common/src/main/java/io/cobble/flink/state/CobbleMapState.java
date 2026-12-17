@@ -6,8 +6,6 @@ import io.cobble.structured.DirectScanBatch;
 import io.cobble.structured.DirectScanCursor;
 import io.cobble.structured.DirectScanRow;
 import io.cobble.structured.DirectWriteBatch;
-import io.cobble.structured.Row;
-import io.cobble.structured.ScanCursor;
 import io.cobble.structured.ScanOptions;
 import io.cobble.flink.common.CobbleStateDescriptor;
 
@@ -52,6 +50,7 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     private final ReusableDataInputView directUserValueInput;
     private final DirectEncodedRow.ColumnDecoder<UV> directUserValueDecoder;
     private final DirectWriteBatch directWriteBatch;
+    private CobbleMapClear mapClear;
 
     private final ScanOptions emptyCheckScanOptions;
     private final ScanOptions emptyCheckFastScanOptions;
@@ -171,7 +170,14 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     @Override
     public void remove(UK userKey) throws IOException {
         Preconditions.checkNotNull(userKey, "MapState user key must not be null.");
-        delete(currentBucket(), entryRowKey(currentKey(), currentNamespace(), userKey));
+        CobbleStateKeySerializer.DirectBufferSlice directKey =
+                directMapEntryRowKey(currentKey(), currentNamespace(), userKeySerializer, userKey);
+        db.deleteDirectWithOptions(
+                currentBucket(),
+                directKey.buffer(),
+                directKey.length(),
+                STATE_COLUMN_INDEX,
+                writeOptions);
     }
 
     @Override
@@ -242,9 +248,18 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     @Override
     protected void clearState(K key, N namespace) throws IOException {
         int bucket = currentBucket();
-        for (byte[] rowKey : scanMatchingRowKeys(bucket, key, namespace)) {
-            delete(bucket, rowKey);
+        byte[] prefix = mapKeyNamespacePrefix(key, namespace);
+        if (mapClear == null) {
+            mapClear = new CobbleMapClear();
         }
+        mapClear.clear(
+                db,
+                bucket,
+                STATE_COLUMN_INDEX,
+                prefix,
+                rowKey -> startsWithMapKeyNamespacePrefix(rowKey, prefix),
+                mapIterationScanOptions,
+                writeOptions);
     }
 
     private N currentNamespace() {
@@ -548,31 +563,6 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         return entries.isEmpty() ? Collections.emptyMap() : entries;
     }
 
-    /** Collects the raw entry row keys for the current logical map so clear() can delete them. */
-    private ArrayList<byte[]> scanMatchingRowKeys(int bucket, K key, N namespace)
-            throws IOException {
-        byte[] keyNamespacePrefix = mapKeyNamespacePrefix(key, namespace);
-        ArrayList<byte[]> rowKeys = new ArrayList<>();
-
-        try (ScanCursor cursor =
-                scanRows(
-                        bucket, scanStartKey(keyNamespacePrefix), scanEndKey(keyNamespacePrefix))) {
-            for (Row row : cursor) {
-                byte[] rowKey = row.getKey();
-                if (!startsWithMapKeyNamespacePrefix(rowKey, keyNamespacePrefix)) {
-                    break;
-                }
-                rowKeys.add(Arrays.copyOf(rowKey, rowKey.length));
-            }
-        }
-
-        return rowKeys;
-    }
-
-    private byte[] entryRowKey(K key, N namespace, UK userKey) throws IOException {
-        return mapEntryRowKey(key, namespace, userKeySerializer, userKey);
-    }
-
     private UV getEntryValueDirect(K key, N namespace, UK userKey) throws IOException {
         CobbleStateKeySerializer.DirectBufferSlice directKey =
                 directMapEntryRowKey(key, namespace, userKeySerializer, userKey);
@@ -637,13 +627,6 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
     }
 
     /** Checks map-entry row shape by separator + encoded key/namespace lengths. */
-    private boolean startsWithMapKeyNamespacePrefix(byte[] rowKey, byte[] keyNamespacePrefix) {
-        if (rowKey.length <= keyNamespacePrefix.length || rowKey[keyNamespacePrefix.length] != 0) {
-            return false;
-        }
-        return keyNamespaceShapeMatches(rowKey.length, keyNamespacePrefix.length, rowKey);
-    }
-
     private boolean startsWithMapKeyNamespacePrefix(ByteBuffer rowKey, byte[] keyNamespacePrefix) {
         if (rowKey.limit() <= keyNamespacePrefix.length
                 || rowKey.get(keyNamespacePrefix.length) != 0) {
@@ -667,43 +650,12 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         return rowKey.get(prefixLength) != 0;
     }
 
-    private static int readTrailingInt(byte[] bytes, int fromEnd) {
-        int start = bytes.length - fromEnd;
-        return ((bytes[start] & 0xFF) << 24)
-                | ((bytes[start + 1] & 0xFF) << 16)
-                | ((bytes[start + 2] & 0xFF) << 8)
-                | (bytes[start + 3] & 0xFF);
-    }
-
     private static int readTrailingInt(ByteBuffer bytes, int fromEnd) {
         int start = bytes.limit() - fromEnd;
         return ((bytes.get(start) & 0xFF) << 24)
                 | ((bytes.get(start + 1) & 0xFF) << 16)
                 | ((bytes.get(start + 2) & 0xFF) << 8)
                 | (bytes.get(start + 3) & 0xFF);
-    }
-
-    private boolean keyNamespaceShapeMatches(
-            int rowKeyLength, int keyNamespacePrefixLength, byte[] rowKey) {
-        if (rowKeyLength < keyNamespacePrefixLength + 1 + mapRowTrailerBytes) {
-            return false;
-        }
-        if (!mapKeyLengthStored && !namespaceLengthStored) {
-            return true;
-        }
-        if (mapKeyLengthStored && namespaceLengthStored) {
-            int keyLength = readTrailingInt(rowKey, Integer.BYTES * 2);
-            int namespaceLength = readTrailingInt(rowKey, Integer.BYTES);
-            return keyLength >= 0
-                    && namespaceLength >= 0
-                    && keyLength + namespaceLength == keyNamespacePrefixLength;
-        }
-        if (mapKeyLengthStored) {
-            int keyLength = readTrailingInt(rowKey, Integer.BYTES);
-            return keyLength >= 0 && keyLength <= keyNamespacePrefixLength;
-        }
-        int namespaceLength = readTrailingInt(rowKey, Integer.BYTES);
-        return namespaceLength >= 0 && namespaceLength <= keyNamespacePrefixLength;
     }
 
     private boolean keyNamespaceShapeMatches(
@@ -727,22 +679,6 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
         }
         int namespaceLength = readTrailingInt(rowKey, Integer.BYTES);
         return namespaceLength >= 0 && namespaceLength <= keyNamespacePrefixLength;
-    }
-
-    /** The map-entry scan starts at key + namespace + 0x00. */
-    private static byte[] scanStartKey(byte[] keyNamespacePrefix) {
-        return appendByte(keyNamespacePrefix, (byte) 0x00);
-    }
-
-    /** The map-entry scan stops before key + namespace + 0x01. */
-    private static byte[] scanEndKey(byte[] keyNamespacePrefix) {
-        return appendByte(keyNamespacePrefix, (byte) 0x01);
-    }
-
-    private static byte[] appendByte(byte[] bytes, byte suffix) {
-        byte[] result = Arrays.copyOf(bytes, bytes.length + 1);
-        result[bytes.length] = suffix;
-        return result;
     }
 
     private DirectScanBounds prepareDirectScanBounds(byte[] keyNamespacePrefix) {
@@ -929,8 +865,13 @@ final class CobbleMapState<K, N, UK, UV> extends AbstractCobbleState<K, N, Map<U
             Preconditions.checkState(!iterationClosed, "Cobble map state is closed.");
             // The captured physical key includes the original keyed-state key and namespace.
             try {
-                saveResumeKey();
-                delete(bucket, resumeKey);
+                if (lastReturnedKey != null) {
+                    ByteBuffer key = lastReturnedKey.slice();
+                    db.deleteDirectWithOptions(
+                            bucket, key, key.remaining(), STATE_COLUMN_INDEX, writeOptions);
+                } else {
+                    delete(bucket, resumeKey);
+                }
                 canRemove = false;
                 if (finished) {
                     resumeKey = null;
