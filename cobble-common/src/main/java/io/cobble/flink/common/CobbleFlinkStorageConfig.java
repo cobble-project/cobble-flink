@@ -1,6 +1,7 @@
 package io.cobble.flink.common;
 
 import io.cobble.Config;
+import io.cobble.SnapshotTools;
 
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
@@ -114,6 +115,17 @@ public final class CobbleFlinkStorageConfig implements Serializable {
         fill(volume);
         return CobbleConnectorStorageOptions.fromVolume(
                 volume.accessId, volume.secretKey, volume.customOptions);
+    }
+
+    /** Probes Cobble's published global snapshot pointer at this exact root without writing. */
+    public boolean hasCurrentGlobalSnapshot(String path, CobbleConnectorStorageOptions explicit) {
+        Config.VolumeDescriptor volume =
+                Config.VolumeDescriptor.singleVolume(nativePath(storageUri(path)));
+        explicit.applyTo(volume);
+        fill(volume);
+        CobbleFlinkFileSystemResolver.applyTo(volume, CobbleConnectorStorageOptions.empty());
+        CobbleLoader.ensureCobbleLoaded();
+        return SnapshotTools.hasCurrentGlobalSnapshot(new Config().addVolume(volume));
     }
 
     public void register(Config config, Config.VolumeDescriptor volume) {

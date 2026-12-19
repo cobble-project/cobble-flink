@@ -4,6 +4,7 @@ import io.cobble.Config;
 import io.cobble.GlobalSnapshot;
 import io.cobble.ShardSnapshot;
 import io.cobble.SnapshotTools;
+import io.cobble.flink.common.CobbleConnectorStorageOptions;
 import io.cobble.flink.common.CobbleEmbeddedCheckpoint;
 import io.cobble.flink.common.CobbleFlinkStorageConfig;
 import io.cobble.flink.common.CobbleSnapshotVolumeRoots;
@@ -42,7 +43,8 @@ final class CobbleEmbeddedCheckpointReadPlanner {
             return Optional.empty();
         }
         if (!looksLikeCheckpointEntry(entry)) return Optional.empty();
-        if (!hasExplicitFlinkSelection(request) && hasNativeCurrentPointer(entry)) {
+        if (!hasExplicitFlinkSelection(request)
+                && hasNativeCurrentPointer(entry, request.path(), config, storageOptions)) {
             // A native root can also contain a Flink job/checkpoint subtree. Preserve its native
             // CURRENT semantics unless the caller explicitly asks to resolve the Flink layout.
             return Optional.empty();
@@ -457,10 +459,14 @@ final class CobbleEmbeddedCheckpointReadPlanner {
                 || request.option(OPERATOR_ID_OPTION) != null;
     }
 
-    private static boolean hasNativeCurrentPointer(Path entry) throws IOException {
+    private static boolean hasNativeCurrentPointer(
+            Path entry, String path, Config config, CobbleFlinkStorageConfig storageOptions)
+            throws IOException {
         FileSystem fs = entry.getFileSystem();
-        FileStatus status = fs.getFileStatus(entry);
-        return status.isDir() && fs.exists(new Path(new Path(entry, "snapshot"), "CURRENT"));
+        return fs.getFileStatus(entry).isDir()
+                && storageOptions
+                        .withRoutes(config)
+                        .hasCurrentGlobalSnapshot(path, CobbleConnectorStorageOptions.empty());
     }
 
     private static boolean looksLikeCheckpointEntry(Path entry) throws IOException {

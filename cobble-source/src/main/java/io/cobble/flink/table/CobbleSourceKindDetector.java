@@ -2,6 +2,7 @@ package io.cobble.flink.table;
 
 import io.cobble.flink.common.CobbleConnectorStorageOptions;
 import io.cobble.flink.common.CobbleEmbeddedCheckpoint;
+import io.cobble.flink.common.CobbleFlinkStorageConfig;
 import io.cobble.flink.common.CobbleMetadataFileIO;
 import io.cobble.flink.common.inspect.InspectSchemaRegistryLayout;
 import io.cobble.flink.common.inspect.StateInspectSchemaStore;
@@ -27,8 +28,8 @@ import java.io.IOException;
  *   <li>A checkpoint root with {@code chk-N/_metadata} and a Cobble manifest copy → STATE.
  *   <li>{@code <path>/inspect-schema/blobs/*.csch} whose blob begins with {@link
  *       StateInspectSchemaStore#MAGIC} (CSCH) → STATE operator root.
- *   <li>{@code <path>/snapshot/CURRENT} or {@code <path>/writer-paths.properties} present but no
- *       recognized schema/checkpoint layout → ambiguous.
+ *   <li>A published global snapshot pointer or {@code <path>/writer-paths.properties} present but
+ *       no recognized schema/checkpoint layout → ambiguous.
  * </ol>
  *
  * <p>An explicit {@code source.kind} wins, but it must not contradict strong on-disk signals: a
@@ -45,7 +46,6 @@ final class CobbleSourceKindDetector {
     private static final String INSPECT_SCHEMA = "inspect-schema";
     private static final String BLOBS = "blobs";
     private static final String SNAPSHOT = "snapshot";
-    private static final String CURRENT = "CURRENT";
     private static final String WRITER_PATHS = "writer-paths.properties";
     private static final String FLINK_METADATA = "_metadata";
     private static final String CHECKPOINT_PREFIX = "chk-";
@@ -54,7 +54,6 @@ final class CobbleSourceKindDetector {
 
     /** Raw layout signal observed at a path, before applying the requested kind. */
     enum Probe {
-        SINK,
         EMBEDDED_CHECKPOINT,
         STATE_CHECKPOINT,
         STATE_OPERATOR,
@@ -90,7 +89,7 @@ final class CobbleSourceKindDetector {
             Probe stateProbe = probeStatePath(pathUri, true);
             if (stateProbe == Probe.UNKNOWN) {
                 Probe tableProbe = probeTableRoot(pathUri, storageOptions);
-                if (tableProbe == Probe.AMBIGUOUS || tableProbe == Probe.SINK) {
+                if (tableProbe == Probe.AMBIGUOUS) {
                     throw new ValidationException(
                             "source.kind='state' was requested, but path appears to be a Cobble"
                                     + " Table root.");
@@ -139,9 +138,10 @@ final class CobbleSourceKindDetector {
                             "source.kind='raw' expects a Cobble table root, but path "
                                     + pathUri
                                     + " does not appear to be a Cobble table root"
-                                    + " (no snapshot/CURRENT or writer-paths.properties found).");
+                                    + " (no published global snapshot pointer or"
+                                    + " writer-paths.properties found).");
                 }
-                return CobbleResolvedSource.raw(rawDiagnostics(pathUri, probe));
+                return CobbleResolvedSource.raw(rawDiagnostics(pathUri));
             case AUTO:
                 return resolveAuto(pathUri, probe, sinkShapedSchema);
             default:
@@ -151,8 +151,7 @@ final class CobbleSourceKindDetector {
 
     private static Probe probeTableRoot(
             String pathUri, CobbleConnectorStorageOptions storageOptions) {
-        try {
-            CobbleMetadataFileIO fileIO = CobbleMetadataFileIO.open(pathUri, storageOptions);
+        try (CobbleMetadataFileIO fileIO = CobbleMetadataFileIO.open(pathUri, storageOptions)) {
             if (!fileIO.exists("")) {
                 throw new ValidationException("Cobble source path does not exist: " + pathUri);
             }
@@ -160,13 +159,14 @@ final class CobbleSourceKindDetector {
             if (magic == StateInspectSchemaStore.MAGIC) {
                 return Probe.STATE_OPERATOR;
             }
-            if (fileIO.exists(SNAPSHOT + "/" + CURRENT) || fileIO.exists(WRITER_PATHS)) {
+            if (fileIO.exists(WRITER_PATHS)
+                    || (fileIO.exists(SNAPSHOT)
+                            && CobbleFlinkStorageConfig.empty()
+                                    .hasCurrentGlobalSnapshot(pathUri, storageOptions))) {
                 return Probe.AMBIGUOUS;
             }
             return Probe.UNKNOWN;
-        } catch (ValidationException e) {
-            throw e;
-        } catch (IOException e) {
+        } catch (IOException | IllegalStateException | LinkageError e) {
             throw new ValidationException("Failed to inspect Cobble table metadata.", e);
         }
     }
@@ -208,11 +208,6 @@ final class CobbleSourceKindDetector {
         }
         if (stateProbe == Probe.STATE_CHECKPOINT) {
             return resolveState(pathUri, StateSourceConfig.Layout.CHECKPOINT_ROOT);
-        }
-        if (stateProbe == Probe.SINK) {
-            throw new ValidationException(
-                    "source.kind='state' was requested, but path appears to be a Cobble sink"
-                            + " table.");
         }
         if (stateProbe == Probe.STATE_OPERATOR) {
             return resolveState(pathUri, StateSourceConfig.Layout.OPERATOR_ROOT);
@@ -276,8 +271,6 @@ final class CobbleSourceKindDetector {
     private static CobbleResolvedSource resolveAuto(
             String pathUri, Probe probe, boolean sinkShapedSchema) {
         switch (probe) {
-            case SINK:
-                return CobbleResolvedSource.sink(sinkDiagnostics(pathUri));
             case EMBEDDED_CHECKPOINT:
                 return resolveState(pathUri, StateSourceConfig.Layout.EMBEDDED_CHECKPOINT);
             case STATE_CHECKPOINT:
@@ -354,20 +347,10 @@ final class CobbleSourceKindDetector {
         }
     }
 
-    private static String rawDiagnostics(String pathUri, Probe probe) {
-        String signal;
-        switch (probe) {
-            case AMBIGUOUS:
-                signal = "snapshot/CURRENT or writer-paths.properties";
-                break;
-            default:
-                signal = "Cobble table root";
-                break;
-        }
+    private static String rawDiagnostics(String pathUri) {
         return "Resolved Cobble raw source for "
                 + pathUri
-                + " from "
-                + signal
+                + " from a published global snapshot pointer or writer-paths.properties"
                 + "; reading raw bytes without typed schema.";
     }
 

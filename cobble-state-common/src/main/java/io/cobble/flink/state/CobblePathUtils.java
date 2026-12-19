@@ -113,14 +113,6 @@ final class CobblePathUtils {
                 snapshotManifestName(checkpointId));
     }
 
-    static String cobbleGlobalSnapshotCurrentPointerPath(
-            String checkpointExternalPointer, String operatorIdHex) {
-        return appendPath(
-                cobbleOperatorSnapshotDirectory(checkpointExternalPointer, operatorIdHex),
-                "snapshot",
-                "CURRENT");
-    }
-
     static String checkpointGlobalSnapshotManifestCopyPath(
             String checkpointExternalPointer, String operatorIdHex) {
         return appendPath(

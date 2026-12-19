@@ -109,6 +109,29 @@ class CobbleSourceKindDetectorTest {
     }
 
     @Test
+    void detectsPublishedAtomicPointerButNotUnfinishedPayload() throws Exception {
+        Path root = tempDir.resolve("atomic-pointer");
+        Path atomic = root.resolve("snapshot").resolve("CURRENT-ATOMIC");
+        write(atomic.resolve("00000000000000000001.data"), new byte[] {1});
+
+        assertThrows(
+                ValidationException.class,
+                () ->
+                        CobbleSourceKindDetector.detect(
+                                uri(root), CobbleSourceKind.AUTO, SINK_SHAPED));
+
+        write(atomic.resolve("00000000000000000001.complete-1-a505df1b"), new byte[0]);
+        assertEquals(
+                CobbleSourceKind.SINK,
+                CobbleSourceKindDetector.detect(uri(root), CobbleSourceKind.AUTO, SINK_SHAPED)
+                        .kind());
+        assertEquals(
+                CobbleSourceKind.RAW,
+                CobbleSourceKindDetector.detect(uri(root), CobbleSourceKind.RAW, NOT_SINK_SHAPED)
+                        .kind());
+    }
+
+    @Test
     void autoUnknownPathFailsEvenWithSinkShapedDdl() throws Exception {
         Path root = tempDir.resolve("empty-unknown");
         Files.createDirectories(root);

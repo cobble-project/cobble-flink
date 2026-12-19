@@ -1,6 +1,7 @@
 package io.cobble.flink.table;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -124,6 +125,36 @@ class CobbleEmbeddedCheckpointReadPlannerTest {
                                         "data",
                                         null,
                                         Collections.<String, String>emptyMap()))
+                        .isPresent());
+    }
+
+    @Test
+    void publishedAtomicPointerWinsUnlessFlinkCheckpointIsExplicitlySelected() throws Exception {
+        java.nio.file.Path root = Files.createDirectory(tempDir.resolve("mixed-root"));
+        writeCheckpoint(root.resolve("job").resolve("chk-1"), 1L, new OperatorID(1L, 2L));
+        java.nio.file.Path atomic =
+                Files.createDirectories(root.resolve("snapshot").resolve("CURRENT-ATOMIC"));
+        Files.write(atomic.resolve("00000000000000000001.data"), new byte[] {1});
+
+        Config config = new Config().addVolume(tempDir.toString()).numColumns(1).totalBuckets(4);
+        TablePathRequest automatic =
+                new TablePathRequest(
+                        new Path(root.toUri()).toString(), "state", null, Collections.emptyMap());
+        assertTrue(
+                CobbleEmbeddedCheckpointReadPlanner.resolve(config.copy(), automatic).isPresent());
+
+        Files.createFile(atomic.resolve("00000000000000000001.complete-1-a505df1b"));
+        assertFalse(
+                CobbleEmbeddedCheckpointReadPlanner.resolve(config.copy(), automatic).isPresent());
+        assertTrue(
+                CobbleEmbeddedCheckpointReadPlanner.resolve(
+                                config.copy(),
+                                request(
+                                        root,
+                                        Collections.singletonMap(
+                                                CobbleEmbeddedCheckpointReadPlanner
+                                                        .CHECKPOINT_ID_OPTION,
+                                                "1")))
                         .isPresent());
     }
 
