@@ -2,12 +2,8 @@ package io.cobble.flink.table;
 
 import io.cobble.flink.catalog.CobbleCatalogTableReference;
 import io.cobble.flink.common.table.CobbleTableRowConverter;
-import io.cobble.table.TableReadCursor;
-import io.cobble.table.TableReadEntry;
-import io.cobble.table.TableReadProvider;
-import io.cobble.table.TableReadRange;
-import io.cobble.table.TableReadSession;
 import io.cobble.table.TableReader;
+import io.cobble.table.TableScanCursor;
 import io.cobble.table.TableScanPlan;
 import io.cobble.table.TableScanSplit;
 import io.cobble.table.Value;
@@ -173,9 +169,7 @@ final class CobbleCatalogScanSource
         private final ArrayDeque<Split> pending = new ArrayDeque<>();
         private CompletableFuture<Void> available = new CompletableFuture<>();
         private Split current;
-        private TableReadProvider<List<Value>, ?> provider;
-        private TableReadSession<List<Value>, ?> session;
-        private TableReadCursor<List<Value>> cursor;
+        private TableScanCursor cursor;
         private long emitted;
         private boolean finished;
 
@@ -203,27 +197,26 @@ final class CobbleCatalogScanSource
                     return InputStatus.NOTHING_AVAILABLE;
                 }
                 // Revalidate identity before opening the durable fixed assignment after failover.
-                try (CobbleCatalogTableReference.Opened ignored = reference.openValidated()) {
-                    provider =
-                            current.plan.open(
-                                    reference.runtimeConfig(), current.plan.splits().get(0));
-                    session = provider.open();
-                    cursor = session.scan(new TableReadRange(0, Integer.MAX_VALUE), null);
+                try (CobbleCatalogTableReference.Opened opened = reference.openValidated()) {
+                    cursor =
+                            opened.table()
+                                    .openScan(
+                                            reference.runtimeConfig(),
+                                            current.plan,
+                                            current.plan.splits().get(0));
                 }
                 emitted = 0;
-                // Native plans expose no seek token yet. Replaying a fixed immutable split
-                // preserves
-                // exact progress without deriving private physical key or manifest layouts.
+                // Replay the fixed split to restore progress without interpreting physical keys.
                 while (emitted < current.emitted) {
-                    if (cursor.next() == null)
+                    if (cursor.nextRow() == null)
                         throw new IOException(
                                 "Catalog scan split ended before its checkpoint position.");
                     emitted++;
                 }
             }
-            TableReadEntry<List<Value>> entry = cursor.next();
-            if (entry != null) {
-                output.collect(converter.toRowData(entry.value()));
+            List<Value> row = cursor.nextRow();
+            if (row != null) {
+                output.collect(converter.toRowData(row));
                 emitted++;
                 context.metricGroup().getIOMetricGroup().getNumRecordsInCounter().inc();
                 return InputStatus.MORE_AVAILABLE;
@@ -269,10 +262,6 @@ final class CobbleCatalogScanSource
         private void closeCursor() {
             if (cursor != null) cursor.close();
             cursor = null;
-            if (session != null) session.close();
-            session = null;
-            if (provider != null) provider.close();
-            provider = null;
         }
     }
 
