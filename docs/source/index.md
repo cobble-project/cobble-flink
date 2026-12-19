@@ -380,13 +380,13 @@ record/byte semantics, and lookup outcomes.
 Other Java engines can use the read plugin bundled with `cobble-state` to consume
 state snapshots. See [Read State Outside Flink](../table-read-spi.md).
 
-- `scan.mode = 'streaming'` currently works only with
+- Path-based typed and raw scans support `scan.mode = 'streaming'` only with
   `scan.checkpoint-id = 'latest'`.
+- State scans and state lookups require `scan.mode = 'batch'`.
 - The source currently returns `INSERT` rows only.
 - If `bucket` is specified, it must be greater than zero.
 - `scan.poll-interval-ms` must be greater than zero.
 - Lookup joins require equality conditions on the full `PRIMARY KEY`.
 - Lookup joins currently support only top-level key columns.
-- State lookup currently supports only `scan.mode = 'batch'`.
 - State lookup is exact-key lookup only. Prefix lookup and partial-key lookup
   are not supported.
